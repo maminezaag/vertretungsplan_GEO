@@ -6,6 +6,7 @@ Fonctionnement :
   - Deux jobs cron-job.org appellent le MÊME lien GitHub (POST avec
     {"ref":"main"}), sans paramètre de mode :
       * 0 7-12 * * 1-5    : lundi-vendredi à 07, 08, 09, 10, 11 et 12 h
+      * 30 7 * * 1-5     : rattrapage lundi-vendredi à 07h30
       * 0 19 * * 0-4     : dimanche-jeudi à 19 h
     Le script choisit le mode d'après la date et l'heure de Berlin.
     Il refuse les déclenchements automatiques hors de ces jours/plages.
@@ -23,23 +24,22 @@ Fonctionnement :
 
         2) Sinon, du lundi au vendredi, si l'heure est dans la fenêtre
            du MATIN (7h–12h) ET que
-           le rapport "matin" n'a pas encore été envoyé aujourd'hui
-           → mode "matin" : lit la page d'AUJOURD'HUI (subst_001.htm) et
-             envoie TOUJOURS un email complet (même contenu que celui de
-             la veille au soir si rien n'a changé — pas grave, voulu).
+           le rapport "matin" n'a pas encore été effectué aujourd'hui
+           → mode "matin" : cherche le plan d'AUJOURD'HUI sur les DEUX
+             pages du site (subst_001.htm, puis subst_002.htm).
 
-        3) Sinon, du lundi au vendredi, de 8h à 12h,
-           → mode "journee" : relit la page d'AUJOURD'HUI et envoie un
-             email UNIQUEMENT si une entrée nouvelle (absente de la
-             baseline laissée par le rapport du matin) est détectée.
+        3) Sinon, du lundi au vendredi, de 7h à 12h,
+           → mode "journee" : recherche les NOUVEAUTÉS pour aujourd'hui
+             sur les deux pages (y compris à 07h30, si le rapport de
+             07h00 était déjà terminé).
 
         4) Sinon → rien à faire, le script s'arrête proprement.
 
     Grâce à la garde "pas encore fait aujourd'hui" combinée à des fenêtres
-    larges, le PREMIER appel du jour qui tombe entre 7h et 12h devient
-    automatiquement le rapport "matin" — même s'il arrive en retard (ex. à
-    8h05 au lieu de 7h00 pile). Les appels suivants dans cette même plage
-    redeviennent alors des vérifications différentielles ("journee").
+    larges, le PREMIER appel valide entre 7h et 12h devient automatiquement
+    le rapport "matin" — si les deux pages sont encore anciennes, le prochain
+    appel (07h30 ou 08h) retente. Les appels suivants, même à 07h30,
+    vérifient seulement les nouveautés ("journee").
 
   - La variable d'environnement MODE peut toujours imposer un mode
     (soir/matin/journee) — utile pour les tests manuels via
@@ -54,13 +54,11 @@ Fonctionnement :
     "aujourd'hui" et "demain").
 
   - Garde-fou "page pas encore à jour" : avant d'envoyer quoi que ce soit,
-    le script compare la date RÉELLEMENT affichée sur la page (ex. "6.10.2026
-    Dienstag") à la date ATTENDUE pour ce passage (aujourd'hui pour
-    matin/journee, demain pour soir). Si la page est encore datée d'un jour
-    antérieur (pas encore republiée par l'école), le script n'envoie AUCUN
-    email et ne marque rien comme "fait" — il réessaiera au prochain appel,
-    plutôt que de signaler une information périmée comme si elle était
-    à jour.
+    le script cherche une page datée EXACTEMENT du jour attendu :
+    aujourd'hui pour matin/journee, demain pour soir. Il teste les deux
+    URLs, dans l'ordre adapté au mode. Si aucune page ne correspond, aucun
+    email n'est envoyé et le mode n'est pas marqué comme terminé :
+    il réessaie au prochain déclenchement.
 """
 
 import os
@@ -89,7 +87,7 @@ ART_CIBLE = "entfall"  # comparaison insensible à la casse
 # "déjà envoyé aujourd'hui" (voir detecter_mode) évite les doublons.
 SOIR_HEURES = range(19, 23)     # 19h–22h : tolérance si l'appel de 19h est en retard
 MATIN_HEURES = range(7, 13)     # 07h–12h : 1er passage = rapport complet
-JOURNEE_HEURES = range(8, 13)   # 08h–12h : passages suivants = nouveautés seulement
+JOURNEE_HEURES = range(7, 13)   # 07h–12h : y compris contrôle des nouveautés à 07h30
 MAX_STUNDE = 6                 # Ne jamais annoncer une annulation à partir de la 7e heure
 
 MODES_VALABLES = {"soir", "matin", "journee"}
@@ -116,7 +114,7 @@ TZ_BERLIN = ZoneInfo("Europe/Berlin")
 # --- Récupération et analyse de la page -------------------------------------
 
 def recuperer_page(url: str) -> str:
-    headers = {"User-Agent": "Mozilla/5.0"}
+    headers = {"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache", "Pragma": "no-cache"}
     resp = requests.get(url, headers=headers, timeout=20)
     resp.raise_for_status()
     resp.encoding = resp.apparent_encoding
@@ -126,7 +124,9 @@ def recuperer_page(url: str) -> str:
 def nettoyer_cellule(fragment_html: str) -> str:
     """Enlève les balises HTML restantes et décode les caractères
     spéciaux (ex : &amp; -> &) d'un morceau de HTML."""
-    texte = re.sub(r"<[^>]+>", "", fragment_html)
+    # Séparer les champs situés de part et d'autre des balises : sans
+    # espace, "Stand: 07:26</h3><h2>2.12..." deviendrait "07:262.12...".
+    texte = re.sub(r"<[^>]+>", " ", fragment_html)
     return unescape(texte).strip()
 
 
@@ -313,44 +313,53 @@ def formater_entrees(entrees, date_plan: str, url: str) -> str:
     return "\n".join(lignes)
 
 
-def traiter_page(url: str, date_iso: str, signaled: dict, libelle_sujet: str, forcer_envoi: bool = False):
-    """Récupère la page, met à jour `signaled[date_iso]` en place, et envoie
-    un email selon le mode :
-      - forcer_envoi=True  : envoie TOUJOURS un mail complet avec toutes les
-        entrées "Entfall" trouvées (utilisé pour les modes "matin" et "soir").
-      - forcer_envoi=False : envoie uniquement les entrées NOUVELLES par
-        rapport à l'état déjà enregistré (utilisé pour le mode "journee").
+def trouver_page_pour_date(urls: list[str], date_iso: str):
+    """Essaie les deux pages sans présumer que subst_001 est déjà basculée.
 
-    Valeur de retour :
-      - True  : email envoyé
-      - False : page lue avec succès mais rien à envoyer
-      - None  : échec de la récupération de la page, OU page pas encore à
-                jour (contenu daté d'un jour antérieur à `date_iso`) — dans
-                les deux cas on réessaiera au prochain appel du
-                planificateur, sans rien envoyer ni marquer comme "fait".
+    Renvoie (url, html, date_plan) pour la PREMIÈRE page qui porte la date
+    demandée, ou None si les deux pages sont périmées, futures ou illisibles.
+    Jamais de données provenant d'une mauvaise date.
     """
-    try:
-        page_html = recuperer_page(url)
-    except Exception as e:
-        print(f"[ERREUR] Impossible de récupérer {url} : {e}")
-        return None
-
-    date_plan = extraire_date_plan(page_html)
-
-    # --- Garde-fou : la page doit correspondre au jour attendu ---
-    # L'école ne republie pas forcément la page exactement à l'heure prévue ;
-    # si le contenu est encore celui d'un jour antérieur, on ne doit RIEN
-    # envoyer (ce serait une information périmée présentée comme à jour).
     date_attendue = date.fromisoformat(date_iso)
-    date_reelle = parser_date_plan(date_plan)
-    if date_reelle is None or date_reelle != date_attendue:
+    for url in urls:
+        nom_page = url.rsplit('/', 1)[-1]
+        try:
+            page_html = recuperer_page(url)
+        except Exception as e:
+            print(f"[ERREUR] Impossible de récupérer {nom_page} : {e}")
+            continue
+
+        date_plan = extraire_date_plan(page_html)
+        date_reelle = parser_date_plan(date_plan)
+        if date_reelle == date_attendue:
+            print(f"[OK] {nom_page} correspond au {date_iso} : '{date_plan}'.")
+            return url, page_html, date_plan
+
         print(
-            f"[ATTENTION] Page pas encore à jour pour {url.rsplit('/', 1)[-1]} : "
-            f"contenu daté '{date_plan}' au lieu du {date_attendue.isoformat()} attendu "
-            "— aucun email envoyé, nouvelle tentative au prochain appel."
+            f"[ATTENTION] {nom_page} affiche '{date_plan}' et non le "
+            f"{date_iso} attendu : essai de l'autre page."
         )
+
+    print(
+        f"[ATTENTION] Aucune des pages ne correspond au {date_iso} attendu "
+        "— aucun email envoyé, nouvel essai au prochain déclenchement."
+    )
+    return None
+
+
+def traiter_page(urls: list[str], date_iso: str, signaled: dict,
+                 libelle_sujet: str, forcer_envoi: bool = False):
+    """Trouve une page à la bonne date, puis envoie le rapport ou le diff.
+
+    None signifie qu'aucune page n'était valide : pas de changement dans
+    l'état, et le rapport complet sera de nouveau tenté à la prochaine
+    exécution. Sinon le résultat indique si un email est parti.
+    """
+    resultat_page = trouver_page_pour_date(urls, date_iso)
+    if resultat_page is None:
         return None
 
+    url, page_html, date_plan = resultat_page
     entrees = extraire_entrees_entfall(page_html, date_plan)
     deja_signalees = set(signaled.get(date_iso, []))
 
@@ -362,7 +371,7 @@ def traiter_page(url: str, date_iso: str, signaled: dict, libelle_sujet: str, fo
     print(
         f"{date_iso} ({url.rsplit('/', 1)[-1]}) — "
         f"{len(entrees)} entrée(s) 'Entfall' au total, {len(a_envoyer)} à envoyer "
-        f"({'envoi forcé' if forcer_envoi else 'diff uniquement'})."
+        f"({'rapport complet' if forcer_envoi else 'nouvelles seulement'})."
     )
 
     email_envoye = False
@@ -375,10 +384,8 @@ def traiter_page(url: str, date_iso: str, signaled: dict, libelle_sujet: str, fo
         print("Email envoyé.")
         email_envoye = True
     else:
-        print("Rien à envoyer.")
+        print("Aucune annulation à envoyer.")
 
-    # On garde toutes les entrées actuellement présentes sur la page, plus
-    # celles déjà signalées auparavant (baseline pour les diffs suivants).
     signaled[date_iso] = sorted(deja_signalees | {e["cle"] for e in entrees})
     return email_envoye
 
@@ -389,8 +396,9 @@ def detecter_mode(maintenant: datetime, etat: dict, today_iso: str):
     """Contrôle le jour ET l'heure de Berlin avant de choisir un mode.
 
     Dimanche : soir seulement (19h, avec tolérance pour un appel en retard).
-    Lundi-jeudi : rapport matinal à 07h puis nouveautés 08h-12h, soir à 19h.
-    Vendredi : rapport matinal à 07h puis nouveautés 08h-12h, aucun soir.
+    Lundi-jeudi : rapport matinal à 07h, rattrapage/nouveautés à 07h30,
+                  puis 08h-12h, soir à 19h.
+    Vendredi : même matinée, aucun soir.
     Samedi : aucun lancement automatique.
 
     Les modes imposés manuellement restent disponibles pour les tests.
@@ -467,16 +475,16 @@ def main():
     # --- Exécution du mode ---
     if mode == "soir":
         # Info complète sur DEMAIN, toujours envoyée (une fois par jour).
-        resultat = traiter_page(URL_DEMAIN, tomorrow_iso, signaled, "morgen", forcer_envoi=True)
+        resultat = traiter_page([URL_DEMAIN, URL_AUJOURDHUI], tomorrow_iso, signaled, "morgen", forcer_envoi=True)
     elif mode == "matin":
         # Info complète sur AUJOURD'HUI, toujours renvoyée (une fois par
         # jour, même si déjà envoyée la veille à 20h). Sert aussi de
         # nouvelle "baseline" pour les vérifications de la journée.
-        resultat = traiter_page(URL_AUJOURDHUI, today_iso, signaled, "heute", forcer_envoi=True)
+        resultat = traiter_page([URL_AUJOURDHUI, URL_DEMAIN], today_iso, signaled, "heute", forcer_envoi=True)
     else:  # journee
         # Uniquement les nouveautés par rapport à l'état laissé par le
-        # passage de 07h15 (ou par un passage "journee" précédent).
-        resultat = traiter_page(URL_AUJOURDHUI, today_iso, signaled, "heute", forcer_envoi=False)
+        # passage de 07h00/07h30 (ou par un contrôle précédent).
+        resultat = traiter_page([URL_AUJOURDHUI, URL_DEMAIN], today_iso, signaled, "heute", forcer_envoi=False)
 
     # On marque le rapport complet comme "fait pour aujourd'hui" seulement si
     # la page a été lue avec succès (resultat None = échec -> on réessaiera
